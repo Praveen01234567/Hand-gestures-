@@ -1,0 +1,276 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>HandConnect – Laser Beams</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #000; overflow: hidden; font-family: 'Courier New', monospace; }
+  #container { position: relative; width: 100vw; height: 100vh; }
+  video { position: absolute; top: 0; left: 0; width: 100%; height: 100%;
+    object-fit: cover; transform: scaleX(-1); opacity: 0.85; }
+  canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+  #hud {
+    position: absolute; top: 16px; left: 16px; z-index: 10;
+    background: rgba(0,0,0,0.6); border: 1px solid #0ff4;
+    border-radius: 6px; padding: 10px 14px; color: #0ff; font-size: 13px;
+    line-height: 1.8; min-width: 160px;
+  }
+  #hud .label { color: #888; font-size: 11px; }
+  #hud .val { color: #0ff; font-weight: bold; }
+  #hud .pinch { color: #0f0; font-weight: bold; }
+  #status {
+    position: absolute; bottom: 24px; left: 50%; transform: translateX(-50%);
+    color: #fff8; font-size: 14px; z-index: 10; letter-spacing: 2px;
+    text-transform: uppercase;
+  }
+  #title {
+    position: absolute; top: 16px; left: 50%; transform: translateX(-50%);
+    color: #fff; font-size: 18px; font-weight: bold; z-index: 10;
+    letter-spacing: 3px; text-shadow: 0 0 20px #0ff, 0 0 40px #0ff8;
+    white-space: nowrap;
+  }
+</style>
+</head>
+<body>
+<div id="container">
+  <video id="video" autoplay playsinline muted></video>
+  <canvas id="canvas"></canvas>
+  <div id="hud">
+    <div><span class="label">Hands Detected: </span><span class="val" id="hud-hands">0</span></div>
+    <div><span class="label">Landmarks: </span><span class="val" id="hud-lm">0</span></div>
+    <div><span class="label">Gesture: </span><span class="pinch" id="hud-gest">—</span></div>
+    <div><span class="label">Confidence: </span><span class="val" id="hud-conf">—</span></div>
+  </div>
+  <div id="title">✦ HAND CONNECT ✦</div>
+  <div id="status" id="status">Loading MediaPipe…</div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+<script>
+const video = document.getElementById('video');
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+const hudHands = document.getElementById('hud-hands');
+const hudLm = document.getElementById('hud-lm');
+const hudGest = document.getElementById('hud-gest');
+const hudConf = document.getElementById('hud-conf');
+
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// Rainbow color for beam index
+function rainbowColor(t, alpha = 1) {
+  const h = (t * 360) % 360;
+  return `hsla(${h},100%,65%,${alpha})`;
+}
+
+// Draw glowing line
+function glowLine(x1, y1, x2, y2, color, width = 2, blur = 18) {
+  ctx.save();
+  ctx.shadowColor = color;
+  ctx.shadowBlur = blur;
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.beginPath();
+  ctx.moveTo(x1, y1);
+  ctx.lineTo(x2, y2);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Draw wireframe diamond at position
+function drawDiamond(cx, cy, size, color) {
+  const pts = [
+    [cx, cy - size],
+    [cx + size * 0.6, cy - size * 0.3],
+    [cx + size * 0.6, cy + size * 0.3],
+    [cx, cy + size],
+    [cx - size * 0.6, cy + size * 0.3],
+    [cx - size * 0.6, cy - size * 0.3],
+  ];
+  ctx.save();
+  ctx.strokeStyle = color;
+  ctx.shadowColor = color;
+  ctx.shadowBlur = 20;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  pts.forEach(([x, y], i) => i === 0 ? ctx.moveTo(x, y) : ctx.lineTo(x, y));
+  ctx.closePath();
+  ctx.stroke();
+  // Inner lines
+  ctx.beginPath();
+  ctx.moveTo(pts[0][0], pts[0][1]); ctx.lineTo(pts[3][0], pts[3][1]);
+  ctx.moveTo(pts[1][0], pts[1][1]); ctx.lineTo(pts[4][0], pts[4][1]);
+  ctx.moveTo(pts[2][0], pts[2][1]); ctx.lineTo(pts[5][0], pts[5][1]);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// Detect pinch (thumb tip = 4, index tip = 8)
+function getPinch(lms) {
+  const thumb = lms[4], index = lms[8];
+  const dx = thumb.x - index.x, dy = thumb.y - index.y;
+  const dist = Math.sqrt(dx*dx + dy*dy);
+  const pinching = dist < 0.06;
+  const conf = Math.max(0, Math.min(100, Math.round((1 - dist / 0.1) * 100)));
+  return { pinching, conf, dist };
+}
+
+// Map normalized coords to canvas
+function toCanvas(lm) {
+  // video is mirrored with CSS scaleX(-1), so mirror x
+  return {
+    x: (1 - lm.x) * canvas.width,
+    y: lm.y * canvas.height
+  };
+}
+
+// Fingertip indices
+const TIPS = [4, 8, 12, 16, 20];
+const KNUCKLES = [2, 5, 9, 13, 17, 0];
+
+let lastResults = null;
+let frameCount = 0;
+
+function onResults(results) {
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+  frameCount++;
+
+  const hands = results.multiHandLandmarks || [];
+  hudHands.textContent = hands.length;
+  hudLm.textContent = hands.length > 0 ? hands[0].length * hands.length : 0;
+  statusEl.textContent = hands.length === 0 ? 'Show your hands to the camera' :
+    hands.length === 1 ? 'Show both hands for laser beams!' : '';
+
+  if (hands.length === 0) {
+    hudGest.textContent = '—';
+    hudConf.textContent = '—';
+    return;
+  }
+
+  // Draw per-hand effects
+  hands.forEach((lms, hi) => {
+    const color = hi === 0 ? '#00ff88' : '#ff00cc';
+    const palm = toCanvas(lms[0]);
+    const wrist = toCanvas(lms[0]);
+
+    // Wireframe diamond at palm
+    drawDiamond(palm.x, palm.y, 38, color);
+
+    // Draw hand skeleton glow
+    const connections = [
+      [0,1],[1,2],[2,3],[3,4],
+      [0,5],[5,6],[6,7],[7,8],
+      [0,9],[9,10],[10,11],[11,12],
+      [0,13],[13,14],[14,15],[15,16],
+      [0,17],[17,18],[18,19],[19,20],
+      [5,9],[9,13],[13,17]
+    ];
+    connections.forEach(([a, b]) => {
+      const p1 = toCanvas(lms[a]), p2 = toCanvas(lms[b]);
+      glowLine(p1.x, p1.y, p2.x, p2.y, color + '88', 1, 8);
+    });
+
+    // Pinch detection
+    const { pinching, conf } = getPinch(lms);
+    if (hi === 0) {
+      hudGest.textContent = pinching ? 'PINCH !' : 'OPEN';
+      hudConf.textContent = conf + '%';
+      hudGest.style.color = pinching ? '#0f0' : '#ff0';
+    }
+
+    // Glow dots on fingertips
+    TIPS.forEach(ti => {
+      const p = toCanvas(lms[ti]);
+      ctx.save();
+      ctx.shadowColor = color;
+      ctx.shadowBlur = 25;
+      ctx.fillStyle = color;
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    });
+  });
+
+  // Laser beams between 2 hands
+  if (hands.length >= 2) {
+    const h0 = hands[0], h1 = hands[1];
+    const beamPairs = [
+      [4, 4], [8, 8], [12, 12], [16, 16], [20, 20],
+      [4, 8], [8, 4], [4, 20], [20, 4],
+      [0, 0]
+    ];
+
+    beamPairs.forEach(([a, b], i) => {
+      const p1 = toCanvas(h0[a]);
+      const p2 = toCanvas(h1[b]);
+      const color = rainbowColor(i / beamPairs.length + frameCount * 0.002);
+      const width = i < 5 ? 2.5 : 1.5;
+      glowLine(p1.x, p1.y, p2.x, p2.y, color, width, 22);
+      // Second pass for extra glow
+      glowLine(p1.x, p1.y, p2.x, p2.y, '#fff', 0.5, 4);
+    });
+
+    // Particle sparks at midpoints
+    if (frameCount % 3 === 0) {
+      beamPairs.slice(0,5).forEach(([a, b], i) => {
+        const p1 = toCanvas(h0[a]);
+        const p2 = toCanvas(h1[b]);
+        const mx = (p1.x + p2.x) / 2 + (Math.random() - 0.5) * 12;
+        const my = (p1.y + p2.y) / 2 + (Math.random() - 0.5) * 12;
+        const color = rainbowColor(Math.random());
+        ctx.save();
+        ctx.shadowColor = color;
+        ctx.shadowBlur = 15;
+        ctx.fillStyle = color;
+        ctx.beginPath();
+        ctx.arc(mx, my, Math.random() * 3 + 1, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      });
+    }
+  }
+}
+
+// Init MediaPipe
+const hands = new Hands({
+  locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+  maxNumHands: 2,
+  modelComplexity: 1,
+  minDetectionConfidence: 0.7,
+  minTrackingConfidence: 0.5
+});
+
+hands.onResults(onResults);
+
+const camera = new Camera(video, {
+  onFrame: async () => {
+    await hands.send({ image: video });
+  },
+  width: 1280,
+  height: 720
+});
+
+camera.start().then(() => {
+  statusEl.textContent = 'Show your hands to the camera';
+}).catch(err => {
+  statusEl.textContent = '⚠ Camera access denied. Please allow camera.';
+  console.error(err);
+});
+</script>
+</body>
+</html>
